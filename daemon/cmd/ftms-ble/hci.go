@@ -320,6 +320,10 @@ func (h *HCI) EnableAdvertising(on bool) error {
 	if on {
 		v = 1
 	}
-	_, err := h.Command(0x200A, []byte{v})
+	r, err := h.Command(0x200A, []byte{v})
+	// 0x0C (command disallowed): it is in that state already
+	if err != nil && len(r) > 0 && r[0] == 0x0C {
+		return nil
+	}
 	return err
 }

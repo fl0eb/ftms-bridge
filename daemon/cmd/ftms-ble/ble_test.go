@@ -23,6 +23,7 @@ type fake struct {
 	frags          int
 	resets         int
 	rsp            []byte // last scan response data
+	refuseAdv      bool
 	addr, params   []byte
 }
 
@@ -36,6 +37,10 @@ func (f *fake) Command(p []byte) error {
 	f.ops = append(f.ops, op)
 	ret := []byte{0}
 	switch op {
+	case 0x200A:
+		if f.refuseAdv {
+			ret = []byte{0x0C}
+		}
 	case 0x2005:
 		f.addr = append([]byte{}, p[3:]...)
 	case 0x2006:
@@ -298,5 +303,31 @@ func TestAddressFollowsName(t *testing.T) {
 	defer f.mu.Unlock()
 	if !bytes.Equal(f.addr, want[:]) || f.params[5] != 1 {
 		t.Fatalf("addr % x params % x", f.addr, f.params)
+	}
+}
+
+func TestAlreadyAdvertisingIsNotAFailure(t *testing.T) {
+	f := newFake()
+	f.refuseAdv = true
+	h := NewHCI(f)
+	defer h.Close()
+	if err := h.EnableAdvertising(true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReadErrorsAreBounded(t *testing.T) {
+	var r readErrors
+	for i := 0; i < maxReadErrors; i++ {
+		if !r.tolerate(1) {
+			t.Fatal("gave up early")
+		}
+	}
+	if r.tolerate(1) {
+		t.Fatal("never gives up")
+	}
+	r.ok(1)
+	if !r.tolerate(1) {
+		t.Fatal("count not reset")
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -42,7 +43,10 @@ var (
 	usbUnhalt  = ioc(2, 21, 4) // USBDEVFS_CLEAR_HALT
 )
 
-type usb struct{ fd int }
+type usb struct {
+	fd   int
+	errs readErrors
+}
 
 func (u *usb) ioctl(req uintptr, p unsafe.Pointer) (int, error) {
 	n, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(u.fd), req, uintptr(p))
@@ -51,6 +55,8 @@ func (u *usb) ioctl(req uintptr, p unsafe.Pointer) (int, error) {
 	}
 	return int(n), nil
 }
+
+var errNoStick = errors.New("stick " + vid + ":" + pid + " not plugged in")
 
 func openUSB() (*usb, error) {
 	dirs, _ := filepath.Glob("/sys/bus/usb/devices/*")
@@ -65,7 +71,7 @@ func openUSB() (*usb, error) {
 		if err != nil {
 			return nil, err
 		}
-		u := &usb{fd}
+		u := &usb{fd: fd}
 		iface := uint32(0)
 		if _, err := u.ioctl(usbClaim, unsafe.Pointer(&iface)); err != nil {
 			syscall.Close(fd)
@@ -80,7 +86,7 @@ func openUSB() (*usb, error) {
 		}
 		return u, nil
 	}
-	return nil, errors.New("stick " + vid + ":" + pid + " not plugged in")
+	return nil, errNoStick
 }
 
 func (u *usb) Command(b []byte) error {
@@ -104,9 +110,22 @@ func (u *usb) read(ep uint32) ([]byte, error) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, u.recover(ep, err)
 	}
+	u.errs.ok(ep)
 	return b[:n], nil
+}
+
+// recover keeps the link up over a single transfer error (the treadmill's USB
+// controller reports a data toggle error now and then).
+func (u *usb) recover(ep uint32, err error) error {
+	if errors.Is(err, syscall.ENODEV) || !u.errs.tolerate(ep) {
+		return err
+	}
+	log.Printf("[ble] usb read 0x%02x: %v; carrying on", ep, err)
+	u.ioctl(usbUnhalt, unsafe.Pointer(&ep))
+	time.Sleep(20 * time.Millisecond)
+	return nil
 }
 
 func (u *usb) ReadEvent() ([]byte, error) { return u.read(epEvent) }

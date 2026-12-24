@@ -159,7 +159,8 @@ func main() {
 		if err == errChanged {
 			last = "" // report a failure of the next start again
 		}
-		if err != nil && err != errChanged && err.Error() != last { // don't fill the log while unplugged
+		// only a missing stick repeats silently
+		if err != nil && err != errChanged && (err.Error() != last || !errors.Is(err, errNoStick)) { // don't fill the log while unplugged
 			log.Printf("[ble] %v; retrying", err)
 			last = err.Error()
 		}
