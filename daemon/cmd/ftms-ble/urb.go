@@ -2,8 +2,8 @@ package main
 
 // The stick is read the way Linux's own Bluetooth driver does it: one request
 // per endpoint stays queued until data arrives. Reading with a timeout instead
-// cancels the request every second, which is the likely cause of the data
-// toggle errors on the treadmill's USB controller.
+// cancels the request every second, which may add to the data toggle errors on
+// the treadmill's USB controller. The cause of those is not known.
 
 import (
 	"encoding/binary"

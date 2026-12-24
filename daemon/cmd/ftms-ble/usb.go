@@ -126,8 +126,13 @@ func (u *usb) recover(ep uint32, err error) error {
 		return err
 	}
 	log.Printf("[ble] usb read 0x%02x: %v; carrying on", ep, err)
-	e := ep
-	u.ioctl(usbUnhalt, unsafe.Pointer(&e))
+	// Only a stalled endpoint is cleared. Like Linux's Bluetooth driver we just
+	// ask again after other errors: clearing resets the stick's data toggle and
+	// the treadmill's USB controller seems not to follow, so the errors repeat.
+	if errors.Is(err, syscall.EPIPE) {
+		e := ep
+		u.ioctl(usbUnhalt, unsafe.Pointer(&e))
+	}
 	time.Sleep(20 * time.Millisecond)
 	if ep == epACLIn {
 		select {

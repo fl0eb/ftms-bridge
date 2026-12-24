@@ -190,6 +190,7 @@ type kernel struct {
 	queued    map[uint8]*urb
 	ready     []*urb
 	discards  int
+	unhalts   int
 	unplugged bool
 }
 
@@ -197,6 +198,8 @@ func (k *kernel) ioctl(req uintptr, p unsafe.Pointer) (int, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	switch req {
+	case usbUnhalt:
+		k.unhalts++
 	case usbSubmit:
 		r := (*urb)(p)
 		if k.queued[r.Endpoint] != nil {
@@ -265,6 +268,20 @@ func TestQueuedReads(t *testing.T) {
 	k.complete(epACLIn, 0, []byte{0x40, 0x20, 1, 0, 9})
 	if b, err := u.ReadACL(); len(b) != 5 || err != nil {
 		t.Fatal(b, err)
+	}
+	k.mu.Lock()
+	cleared := k.unhalts
+	k.mu.Unlock()
+	if cleared != 0 {
+		t.Fatal("cleared the endpoint after a toggle error")
+	}
+	k.complete(epEvent, syscall.EPIPE, nil)
+	k.complete(epEvent, 0, ev)
+	if b, err := u.ReadEvent(); string(b) != string(ev) || err != nil {
+		t.Fatal(b, err)
+	}
+	if k.unhalts != 1 {
+		t.Fatal("stall not cleared", k.unhalts)
 	}
 	u.stopReading()
 	if k.discards != 2 || len(k.ready) != 0 {
