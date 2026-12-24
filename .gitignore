@@ -1,0 +1,8 @@
+build/
+*.apk
+*.jks
+*.keystore
+*.bin
+__pycache__/
+*.log
+config.json
