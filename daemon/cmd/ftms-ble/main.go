@@ -4,7 +4,6 @@ import (
 	_ "embed"
 	"errors"
 	"flag"
-	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -36,102 +35,6 @@ func readSettings(path string) settings {
 	return settings{c.Bluetooth, c.FTMSControl, c.Wahoo, c.SpeedControl, c.BroadcastHR, c.Name, c.Manufacturer, c.Model}
 }
 
-// run serves until the stick fails or a signal arrives.
-func run(t Transport, daemon string, stop <-chan os.Signal, set settings, current func() settings) (err error) {
-	h := NewHCI(t)
-	defer func() {
-		if err != nil && err != errStop && err != errChanged {
-			if rerr := t.Reset(); rerr != nil {
-				log.Printf("[ble] usb reset: %v", rerr)
-			}
-		}
-		h.Close()
-	}()
-	if err := h.Init(firmware, fwConfig); err != nil {
-		return err
-	}
-	if err := h.Advertise(); err != nil {
-		return err
-	}
-	log.Printf("[ble] advertising as %s", localName)
-
-	tbl := newTable(set.Wahoo)
-	var s *session
-	var d *daemonConn
-	var daemonGone <-chan struct{}
-	drop := func() {
-		if d != nil {
-			d.Close()
-		}
-		s, d, daemonGone = nil, nil, nil
-	}
-	defer drop()
-
-	watch := time.NewTicker(2 * time.Second)
-	defer watch.Stop()
-	health := time.NewTicker(10 * time.Second)
-	defer health.Stop()
-	for {
-		select {
-		case <-stop:
-			h.EnableAdvertising(false)
-			h.Command(0x0C03, nil) // drops the connection
-			return errStop
-		case <-watch.C:
-			if current() != set {
-				h.EnableAdvertising(false)
-				h.Command(0x0C03, nil)
-				return errChanged
-			}
-		case err := <-h.Err:
-			return err
-		case <-health.C:
-			if _, err := h.Command(0x1009, nil); err != nil {
-				return fmt.Errorf("health check: %w", err)
-			}
-		case <-daemonGone:
-			log.Printf("[ble] daemon connection lost, disconnecting central")
-			if _, err := h.Disconnect(s.conn); err != nil {
-				return err
-			}
-			drop()
-			daemonGone = nil
-		case e := <-h.Events:
-			switch {
-			case e[0] == 0x3E && len(e) >= 7 && e[2] == 0x01 && e[3] == 0: // LE connected
-				conn := uint16(e[4]) | uint16(e[5])<<8
-				drop()
-				var cur *session
-				ready := make(chan struct{})
-				client, err := dialDircon(daemon, func(u [16]byte, v []byte) { <-ready; cur.Notify(u, v) })
-				if err != nil {
-					log.Printf("[ble] daemon unreachable: %v", err)
-					if _, err := h.Disconnect(conn); err != nil {
-						return err
-					}
-					continue
-				}
-				d, daemonGone = client, client.closed
-				cur = newSession(tbl, h, conn, d)
-				s = cur
-				close(ready)
-				log.Printf("[ble] central connected")
-			case e[0] == 0x05 && len(e) >= 6: // disconnected
-				log.Printf("[ble] central disconnected (reason 0x%02x), advertising again", e[5])
-				drop()
-				h.resetCredits(h.total)
-				if err := h.EnableAdvertising(true); err != nil {
-					return err
-				}
-			}
-		case pkt := <-h.ACL:
-			if s != nil {
-				s.Feed(pkt)
-			}
-		}
-	}
-}
-
 func main() {
 	daemon := flag.String("dircon", "127.0.0.1:36866", "ftms-bridge address")
 	cfg := flag.String("config", "/data/local/ftms-bridge/config.json", "bridge config")
@@ -143,8 +46,10 @@ func main() {
 	current := func() settings { return readSettings(*cfg) }
 
 	last := ""
+	var wait backoff
 	for {
 		set := current()
+		started := time.Now()
 		var err error
 		if set.Bluetooth {
 			var u *usb
@@ -167,7 +72,7 @@ func main() {
 		select {
 		case <-stop:
 			return
-		case <-time.After(3 * time.Second):
+		case <-time.After(wait.after(err, time.Since(started))):
 		}
 	}
 }

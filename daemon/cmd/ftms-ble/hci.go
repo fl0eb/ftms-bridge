@@ -23,6 +23,11 @@ type Transport interface {
 	Close()
 }
 
+var (
+	commandTimeout = 5 * time.Second
+	creditTimeout  = 2 * time.Second
+)
+
 type HCI struct {
 	t      Transport
 	cmdMu  sync.Mutex // one command at a time
@@ -39,6 +44,7 @@ type HCI struct {
 	credits chan struct{}
 	mtu     int // controller ACL payload size
 	total   int // controller ACL buffer count
+	stalls  int // send buffer timeouts in a row, under sendMu
 }
 
 func NewHCI(t Transport) *HCI {
@@ -177,7 +183,7 @@ func (h *HCI) Command(op uint16, p []byte) ([]byte, error) {
 			return r, fmt.Errorf("command %04x status %x", op, r)
 		}
 		return r, nil
-	case <-time.After(5 * time.Second):
+	case <-time.After(commandTimeout):
 		return nil, fmt.Errorf("command %04x: no answer", op)
 	}
 }
@@ -196,10 +202,17 @@ func (h *HCI) Send(conn, cid uint16, payload []byte) error {
 		n := min(len(frame), h.mtu)
 		select {
 		case <-h.credits:
-		case <-time.After(5 * time.Second):
-			err := errors.New("controller stopped taking data")
-			h.fail(err)
-			return err
+			h.stalls = 0
+		case <-time.After(creditTimeout):
+			// Most likely the "packets completed" event got lost.
+			if h.stalls++; h.stalls > 2 {
+				err := errors.New("controller stopped taking data")
+				h.fail(err)
+				return err
+			}
+			log.Printf("[ble] no send buffer freed, assuming the notice was lost")
+			h.resetCredits(h.total)
+			<-h.credits
 		case <-h.quit:
 			return errors.New("closed")
 		}

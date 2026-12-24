@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -44,11 +45,22 @@ var (
 )
 
 type usb struct {
-	fd   int
-	errs readErrors
+	fd       int
+	errs     readErrors
+	pipes    []*pipe // events, ACL
+	stop     chan struct{}
+	stopOnce sync.Once
+	wg       sync.WaitGroup
+	lost     chan struct{}                                    // incoming data may be gone
+	kernel   func(req uintptr, p unsafe.Pointer) (int, error) // nil: the real ioctl
 }
 
+func (u *usb) Lost() <-chan struct{} { return u.lost }
+
 func (u *usb) ioctl(req uintptr, p unsafe.Pointer) (int, error) {
+	if u.kernel != nil {
+		return u.kernel(req, p)
+	}
 	n, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(u.fd), req, uintptr(p))
 	if e != 0 {
 		return 0, e
@@ -71,7 +83,7 @@ func openUSB() (*usb, error) {
 		if err != nil {
 			return nil, err
 		}
-		u := &usb{fd: fd}
+		u := &usb{fd: fd, lost: make(chan struct{}, 1)}
 		iface := uint32(0)
 		if _, err := u.ioctl(usbClaim, unsafe.Pointer(&iface)); err != nil {
 			syscall.Close(fd)
@@ -83,6 +95,10 @@ func openUSB() (*usb, error) {
 			if _, err := u.ioctl(usbUnhalt, unsafe.Pointer(&ep)); err != nil {
 				log.Printf("[ble] clear endpoint 0x%02x: %v", ep, err)
 			}
+		}
+		if err := u.startReading(); err != nil {
+			u.Close()
+			return nil, fmt.Errorf("start reading: %w", err)
 		}
 		return u, nil
 	}
@@ -103,19 +119,6 @@ func (u *usb) bulk(ep uint32, b []byte, ms uint32) (int, error) {
 	return n, err
 }
 
-func (u *usb) read(ep uint32) ([]byte, error) {
-	b := make([]byte, 1100)
-	n, err := u.bulk(ep, b, 1000)
-	if errors.Is(err, syscall.ETIMEDOUT) || errors.Is(err, syscall.EINTR) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, u.recover(ep, err)
-	}
-	u.errs.ok(ep)
-	return b[:n], nil
-}
-
 // recover keeps the link up over a single transfer error (the treadmill's USB
 // controller reports a data toggle error now and then).
 func (u *usb) recover(ep uint32, err error) error {
@@ -123,26 +126,41 @@ func (u *usb) recover(ep uint32, err error) error {
 		return err
 	}
 	log.Printf("[ble] usb read 0x%02x: %v; carrying on", ep, err)
-	u.ioctl(usbUnhalt, unsafe.Pointer(&ep))
+	e := ep
+	u.ioctl(usbUnhalt, unsafe.Pointer(&e))
 	time.Sleep(20 * time.Millisecond)
+	if ep == epACLIn {
+		select {
+		case u.lost <- struct{}{}:
+		default:
+		}
+	}
 	return nil
 }
 
-func (u *usb) ReadEvent() ([]byte, error) { return u.read(epEvent) }
-func (u *usb) ReadACL() ([]byte, error)   { return u.read(epACLIn) }
+func (u *usb) ReadEvent() ([]byte, error) { return u.read(u.pipes[0]) }
+func (u *usb) ReadACL() ([]byte, error)   { return u.read(u.pipes[1]) }
 
 func (u *usb) WriteACL(b []byte) error {
 	_, err := u.bulk(epACLOut, b, 3000)
+	if err != nil && !errors.Is(err, syscall.ENODEV) {
+		log.Printf("[ble] usb write: %v; trying once more", err)
+		ep := uint32(epACLOut)
+		u.ioctl(usbUnhalt, unsafe.Pointer(&ep))
+		_, err = u.bulk(epACLOut, b, 3000)
+	}
 	return err
 }
 
 // Reset re-enumerates the stick's port after it stopped answering.
 func (u *usb) Reset() error {
+	u.stopReading()
 	_, err := u.ioctl(usbReset, nil)
 	return err
 }
 
 func (u *usb) Close() {
+	u.stopReading()
 	iface := uint32(0)
 	u.ioctl(usbRelease, unsafe.Pointer(&iface))
 	syscall.Close(u.fd)

@@ -8,6 +8,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"ftms-bridge/internal/config"
 	"ftms-bridge/internal/dircon"
@@ -24,7 +25,12 @@ type fake struct {
 	resets         int
 	rsp            []byte // last scan response data
 	refuseAdv      bool
-	addr, params   []byte
+	// faults
+	mute         bool // no command is answered
+	noCredits    bool // sent data is never reported as completed
+	linkGone     bool // Read RSSI says the connection does not exist
+	unplugged    bool
+	addr, params []byte
 }
 
 func newFake() *fake {
@@ -35,8 +41,16 @@ func (f *fake) Command(p []byte) error {
 	op := binary.LittleEndian.Uint16(p)
 	f.mu.Lock()
 	f.ops = append(f.ops, op)
+	if f.mute {
+		f.mu.Unlock()
+		return nil
+	}
 	ret := []byte{0}
 	switch op {
+	case 0x1405:
+		if f.linkGone {
+			ret = []byte{0x02}
+		}
 	case 0x200A:
 		if f.refuseAdv {
 			ret = []byte{0x0C}
@@ -76,11 +90,24 @@ func (f *fake) read(c chan []byte) ([]byte, error) {
 		return nil, nil
 	}
 }
-func (f *fake) ReadEvent() ([]byte, error) { return f.read(f.ev) }
-func (f *fake) ReadACL() ([]byte, error)   { return f.read(f.aclIn) }
+func (f *fake) ReadEvent() ([]byte, error) {
+	f.mu.Lock()
+	gone := f.unplugged
+	f.mu.Unlock()
+	if gone {
+		return nil, syscall.ENODEV
+	}
+	return f.read(f.ev)
+}
+func (f *fake) ReadACL() ([]byte, error) { return f.read(f.aclIn) }
 func (f *fake) WriteACL(b []byte) error {
 	f.out <- append([]byte{}, b...)
-	f.ev <- []byte{0x13, 5, 1, 0x40, 0, 1, 0} // completed
+	f.mu.Lock()
+	silent := f.noCredits
+	f.mu.Unlock()
+	if !silent {
+		f.ev <- []byte{0x13, 5, 1, 0x40, 0, 1, 0} // completed
+	}
 	return nil
 }
 func (f *fake) Reset() error { f.resets++; return nil }
@@ -119,7 +146,7 @@ func TestPeripheral(t *testing.T) {
 	m := mcu.NewClient("", true)
 	m.Start()
 	time.Sleep(50 * time.Millisecond)
-	if err := dircon.NewServer(36897, cfg, m).Start(); err != nil {
+	if err := dircon.NewServer(26896, cfg, m).Start(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -128,7 +155,7 @@ func TestPeripheral(t *testing.T) {
 	done := make(chan error)
 	set := readSettings("")
 	set.Wahoo = true
-	go func() { done <- run(f, "127.0.0.1:36897", stop, set, func() settings { return set }) }()
+	go func() { done <- run(f, "127.0.0.1:26896", stop, set, func() settings { return set }) }()
 	time.Sleep(500 * time.Millisecond)
 	f.mu.Lock()
 	frags, patched := f.frags, f.patched
@@ -329,5 +356,39 @@ func TestReadErrorsAreBounded(t *testing.T) {
 	r.ok(1)
 	if !r.tolerate(1) {
 		t.Fatal("count not reset")
+	}
+}
+
+func TestPacketsFromTransfers(t *testing.T) {
+	p := eventPackets()
+	ev := append([]byte{0x0E, 30}, bytes.Repeat([]byte{7}, 30)...) // two full transfers
+	if got := p.add(ev[:16]); got != nil {
+		t.Fatal("early", got)
+	}
+	if got := p.add(ev[16:]); len(got) != 1 || !bytes.Equal(got[0], ev) {
+		t.Fatalf("event % x", got)
+	}
+	if got := p.add([]byte{0x0E, 1, 9}); len(got) != 1 {
+		t.Fatal("short event")
+	}
+	p.add([]byte{0x0E, 9, 1}) // cut off: dropped, not glued to the next one
+	if got := p.add([]byte{0x0E, 1, 9}); len(got) != 1 || len(got[0]) != 3 {
+		t.Fatalf("after garbage % x", got)
+	}
+	a := aclPackets()
+	acl := append([]byte{0x40, 0x20, 100, 0}, bytes.Repeat([]byte{5}, 100)...)
+	a.add(acl[:64])
+	if got := a.add(acl[64:]); len(got) != 1 || !bytes.Equal(got[0], acl) {
+		t.Fatalf("acl % x", got)
+	}
+}
+
+func TestURBLayout(t *testing.T) {
+	want := uintptr(44)
+	if unsafe.Sizeof(uintptr(0)) == 8 {
+		want = 56
+	}
+	if got := unsafe.Sizeof(urb{}); got != want {
+		t.Fatalf("urb is %d bytes, the kernel's is %d", got, want)
 	}
 }

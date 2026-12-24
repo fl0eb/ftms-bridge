@@ -47,11 +47,11 @@ func TestNoWahooWhenOff(t *testing.T) {
 	cfg := config.NewStore("")
 	m := mcu.NewClient("", true)
 	m.Start()
-	srv := NewServer(36894, cfg, m)
+	srv := NewServer(26894, cfg, m)
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}
-	c, err := net.Dial("tcp", "127.0.0.1:36894")
+	c, err := net.Dial("tcp", "127.0.0.1:26894")
 	if err != nil {
 		t.Fatal(err)
 	}

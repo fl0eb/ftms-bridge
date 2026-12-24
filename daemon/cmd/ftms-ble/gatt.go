@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"log"
 	"sync"
+	"time"
 )
 
 const (
@@ -132,6 +133,7 @@ type session struct {
 	mtu        int
 	cccd       map[uint16]uint16 // value handle -> CCCD value
 	confirming bool              // an indication is unacknowledged
+	since      time.Time         // when it was sent
 	queue      [][]byte          // indications waiting
 
 	partial []byte
@@ -263,7 +265,7 @@ func (s *session) Notify(u [16]byte, v []byte) {
 				s.mu.Unlock()
 				return
 			}
-			s.confirming = true
+			s.confirming, s.since = true, time.Now()
 		case on&1 != 0 && a.prop&propNotify != 0:
 		default:
 			s.mu.Unlock()
@@ -272,6 +274,17 @@ func (s *session) Notify(u [16]byte, v []byte) {
 		s.mu.Unlock()
 		s.reply(pdu)
 		return
+	}
+}
+
+// expireConfirm gives up on a confirmation that never came, so the indications
+// behind it are not held back for good.
+func (s *session) expireConfirm(after time.Duration) {
+	s.mu.Lock()
+	old := s.confirming && time.Since(s.since) > after
+	s.mu.Unlock()
+	if old {
+		s.att([]byte{0x1E})
 	}
 }
 
@@ -300,6 +313,7 @@ func (s *session) att(p []byte) {
 		var next []byte
 		if len(s.queue) > 0 {
 			next, s.queue = s.queue[0], s.queue[1:]
+			s.since = time.Now()
 		} else {
 			s.confirming = false
 		}
@@ -346,7 +360,7 @@ func (s *session) att(p []byte) {
 		// respond before the control point indication the write causes
 		s.mu.Lock()
 		held := s.confirming
-		s.confirming = true
+		s.confirming, s.since = true, time.Now()
 		s.mu.Unlock()
 		code := s.write(h, p[3:], false)
 		if code != 0 {
